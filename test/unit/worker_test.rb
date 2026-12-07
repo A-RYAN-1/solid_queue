@@ -166,6 +166,31 @@ class WorkerTest < ActiveSupport::TestCase
     SolidQueue.on_thread_error = previous_on_thread_error
   end
 
+  test "worker stops the jobs still running when finishing another job fails and shutdown times out" do
+    previous_on_thread_error, SolidQueue.on_thread_error = SolidQueue.on_thread_error, ->(*) { }
+    previous_shutdown_timeout, SolidQueue.shutdown_timeout = SolidQueue.shutdown_timeout, 0.3.seconds
+
+    SolidQueue::ClaimedExecution.any_instance.stubs(:finished).raises(ActiveRecord::StatementInvalid.new("transient DB glitch"))
+
+    @worker.start
+
+    StoreResultJob.perform_later("long", pause: 1.5.seconds)
+    wait_for(timeout: 3.seconds) { JobResult.where(value: "long", status: "started").exists? }
+
+    AddToBufferJob.perform_later "hey!"
+
+    wait_for_registered_processes(0, timeout: 3.seconds)
+    assert_no_registered_processes
+    assert_equal 0, SolidQueue::ClaimedExecution.count
+
+    # The long job was released, so it must not keep running in the stopped worker
+    sleep 2
+    assert_equal "started", JobResult.find_by(value: "long").status
+  ensure
+    SolidQueue.shutdown_timeout = previous_shutdown_timeout
+    SolidQueue.on_thread_error = previous_on_thread_error
+  end
+
   test "worker keeps running after a regular job failure" do
     RaisingJob.perform_later(ExpectedTestError, "B")
     AddToBufferJob.perform_later "ok"
